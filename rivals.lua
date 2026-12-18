@@ -1,4 +1,4 @@
--- Rivals Bench 1.0.0 Winter Glass. Public game identity verified 2026-12-19.
+-- Rivals Bench 1.0.1 Winter Glass. Public game identity verified 2026-12-19.
 -- Player overlays, camera aim assist, and reversible original local weapon finishes. Live testing pending.
 if game.GameId ~= 6035872082 and game.PlaceId ~= 17625359962 then
     warn("[rivals] Join RIVALS by Nosniy Games first.")
@@ -12,7 +12,7 @@ local player=Players.LocalPlayer
 if not player then warn("[rivals] Local player unavailable");return end
 local environment=type(getgenv)=="function" and getgenv() or _G
 if environment.RivalsBench and environment.RivalsBench.unload then environment.RivalsBench.unload() end
-local config={esp=false,aim=false,aimMode="Toggle",skins=false,wall=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
+local config={esp=false,aim=false,silent=false,aimMode="Toggle",skins=false,wall=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
 local state={alive=true,connections={},targets={},visuals={},aimPoint=nil,status="Ready",eligible=0,inFov=0,occluded=0}
 local function track(connection) state.connections[#state.connections+1]=connection end
 state.aimLatched=false
@@ -60,7 +60,7 @@ local function button(owner,caption,x,y,width,height,callback)
 end
 local heading=text(panel,"Rivals Bench",20,14,235,26,20)
 heading.Font=Enum.Font.GothamMedium;heading.Active=true
-local subtitle=text(panel,"RIVALS  /  1.0.0",21,39,245,15,9)
+local subtitle=text(panel,"RIVALS  /  1.0.1",21,39,245,15,9)
 subtitle.TextColor3=colors.muted
 local reopen=button(gui,"Rivals Bench",16,16,150,36,function() panel.Visible=true end)
 reopen.Visible=false
@@ -82,7 +82,7 @@ end
 aimTab=button(tabRail,"Aim",3,3,157,28,function() selectTab("Aim") end)
 visualTab=button(tabRail,"Visuals",164,3,157,28,function() selectTab("Visuals") end)
 local rows,switches={},{}
-local layout={aim={aimPage,0},wall={aimPage,46},esp={visualPage,0},teams={visualPage,46},skins={visualPage,92},crosshair={visualPage,138}}
+local layout={aim={aimPage,0},silent={aimPage,46},wall={aimPage,92},esp={visualPage,0},teams={visualPage,46},skins={visualPage,92},crosshair={visualPage,138}}
 local function toggle(key,caption)
     local slot=layout[key]
     local row=button(slot[1],"",0,slot[2],324,42,function()
@@ -100,6 +100,7 @@ local function toggle(key,caption)
     rows[key]=row
 end
 toggle("aim","Aim assist")
+toggle("silent","Silent Aim")
 toggle("wall","Wall check")
 toggle("esp","Player ESP")
 toggle("teams","Show teammates")
@@ -333,9 +334,64 @@ local function skinStep()
 end
 local skinButton=button(visualPage,"",0,186,324,34,function() skinIndex=skinIndex%#finishes+1 end)
 
+local silentBridge=environment.RivalsBenchRayBridge or {handler=nil}
+state.silentAvailable=environment.RivalsBenchRayBridge~=nil
+state.silentReason="Not initialized"
+state.silentRays=0
+state.redirectedRays=0
+local function rewriteShot(origin,direction)
+    if not state.alive or not config.silent or not state.focused or not state.firing or not state.silentPoint then return nil end
+    if typeof(origin)~="Vector3" or typeof(direction)~="Vector3" or not state.cameraOrigin then return nil end
+    if direction.Magnitude<20 or (origin-state.cameraOrigin).Magnitude>25 then return nil end
+    state.silentRays=state.silentRays+1
+    local point=state.silentTarget and state.silentTarget.Parent and state.silentTarget.Position or state.silentPoint
+    local delta=point-origin
+    if delta.Magnitude<0.01 or delta.Magnitude>direction.Magnitude then return nil end
+    -- Limit changes to forward weapon-length rays while the fire button is down.
+    if direction.Unit:Dot(delta.Unit)<math.cos(math.rad(25)) then return nil end
+    state.redirectedRays=state.redirectedRays+1
+    return delta.Unit*direction.Magnitude
+end
+silentBridge.handler=rewriteShot
+local ownedSilentHandler=rewriteShot
+local function installSilent()
+    if state.silentAvailable then return end
+    if type(checkcaller)~="function" then state.silentReason="Executor missing checkcaller";return end
+    local function attempt(mode)
+        local original
+        local callback=function(owner,...)
+            local intercept=owner==Workspace and (mode=="Direct" or getnamecallmethod()=="Raycast")
+            if intercept and not checkcaller() and silentBridge.handler then
+                local arguments=table.pack(...)
+                local ok,changed=pcall(silentBridge.handler,arguments[1],arguments[2])
+                if ok and changed then
+                    arguments[2]=changed
+                    return original(owner,table.unpack(arguments,1,arguments.n))
+                end
+            end
+            return original(owner,...)
+        end
+        local ok,err=pcall(function()
+            local wrapped=type(newcclosure)=="function" and newcclosure(callback) or callback
+            if mode=="Direct" then original=hookfunction(Workspace.Raycast,wrapped)
+            else original=hookmetamethod(game,"__namecall",wrapped) end
+            assert(type(original)=="function","Hook did not return original function")
+        end)
+        if ok then
+            environment.RivalsBenchRayBridge=silentBridge
+            state.silentAvailable=true;state.silentReason=mode.." ray hook ready"
+        else state.silentReason=tostring(err):sub(1,150) end
+    end
+    if type(hookfunction)=="function" then attempt("Direct") end
+    if not state.silentAvailable and type(hookmetamethod)=="function" and type(getnamecallmethod)=="function" then attempt("Namecall") end
+    if not state.silentAvailable and state.silentReason=="Not initialized" then state.silentReason="Executor lacks raycast hook support" end
+end
+installSilent()
+
 unload=function()
     if not state.alive then return end
     state.alive=false;state.aimPoint=nil;state.silentPoint=nil;state.silentTarget=nil
+    if silentBridge.handler==ownedSilentHandler then silentBridge.handler=nil end
     restoreSkins()
     for _,connection in ipairs(state.connections) do connection:Disconnect() end
     for model in pairs(state.visuals) do clearVisual(model) end
@@ -360,6 +416,8 @@ track(RunService.RenderStepped:Connect(function(dt)
         shimmerClock=(shimmerClock+math.min(dt,0.1)*0.075)%1
         sheenGradient.Offset=Vector2.new(shimmerClock*2-1,0)
     end
+    state.cameraOrigin=camera.CFrame.Position
+    state.firing=state.focused and Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
     local centre=camera.ViewportSize/2
     local radius=config.fov
     circle.Position=UDim2.fromOffset(centre.X,centre.Y);circle.Size=UDim2.fromOffset(radius*2,radius*2)
@@ -370,6 +428,9 @@ track(RunService.RenderStepped:Connect(function(dt)
         local canTarget=state.focused and not Input:GetFocusedTextBox()
         local target=config.aim and canTarget and pickTarget(camera,config.fov)
         state.aimPoint=target and target.Position or nil
+        local silentTarget=config.silent and canTarget and pickTarget(camera,config.fov)
+        state.silentTarget=silentTarget or nil
+        state.silentPoint=silentTarget and silentTarget.Position or nil
     end
     if state.aimPoint and aimActive(config.aim,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),state.focused) then
         camera.CFrame=camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position,state.aimPoint),1-math.exp(-config.smoothing*dt))
@@ -380,6 +441,7 @@ track(RunService.RenderStepped:Connect(function(dt)
         if not ok then state.status=tostring(err) end
         for key,row in pairs(rows) do
             local mode=config[key] and "ON" or "OFF"
+            if key=="silent" and config.silent and not state.silentAvailable then mode="UNSUPPORTED" end
             local sw=switches[key]
             local pending=mode~="ON" and mode~="OFF"
             local caption=row:GetAttribute("Caption")
@@ -398,7 +460,7 @@ track(RunService.RenderStepped:Connect(function(dt)
         local skinOk,skinError=pcall(skinStep)
         if not skinOk then state.status="Skin update: "..tostring(skinError) end
         skinButton.Text="Finish · "..finishes[skinIndex].name.." · local appearance"
-        statusLabel.Text=string.format("%d players · %d eligible · %d blocked\n%s",#state.targets,state.eligible,state.occluded,config.skins and ("Skin · "..finishes[skinIndex].name.." · "..(state.skinParts or 0).." parts") or state.status)
+        statusLabel.Text=string.format("%d players · %d eligible · %d blocked\n%s",#state.targets,state.eligible,state.occluded,config.silent and (state.silentAvailable and ("Silent rays "..state.silentRays.." · redirected "..state.redirectedRays) or state.silentReason) or config.skins and ("Skin · "..finishes[skinIndex].name.." · "..(state.skinParts or 0).." parts") or state.status)
 
     end
 end))
@@ -412,4 +474,4 @@ task.spawn(function()
     end
 end)
 environment.RivalsBench={config=config,state=state,unload=unload}
-print("[rivals] v1.0.0 Winter Glass loaded. Right Shift: menu. End: terminate. Local skins are cosmetic finishes.")
+print("[rivals] v1.0.1 Winter Glass loaded. Right Shift: menu. End: terminate. Local skins are cosmetic finishes.")
