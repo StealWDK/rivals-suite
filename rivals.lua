@@ -1,4 +1,4 @@
--- Rivals Bench 1.0.4 Winter Glass. Public game identity verified 2026-12-19.
+-- Rivals Bench 1.0.5 Winter Glass. Public game identity verified 2026-12-19.
 -- Player overlays, camera aim assist, and reversible original local weapon finishes. Live testing pending.
 if game.GameId ~= 6035872082 and game.PlaceId ~= 17625359962 then
     warn("[rivals] Join RIVALS by Nosniy Games first.")
@@ -60,7 +60,7 @@ local function button(owner,caption,x,y,width,height,callback)
 end
 local heading=text(panel,"Rivals Bench",20,14,235,26,20)
 heading.Font=Enum.Font.GothamMedium;heading.Active=true
-local subtitle=text(panel,"RIVALS  /  1.0.4",21,39,245,15,9)
+local subtitle=text(panel,"RIVALS  /  1.0.5",21,39,245,15,9)
 subtitle.TextColor3=colors.muted
 local reopen=button(gui,"Rivals Bench",16,16,150,36,function() panel.Visible=true end)
 reopen.Visible=false
@@ -507,6 +507,7 @@ state.silentReason=state.silentAvailable and "Existing ray hook ready" or "Not i
 state.silentRays=0
 state.redirectedRays=0
 local function rewriteShot(origin,direction)
+    if config.silent then state.observedRays=(state.observedRays or 0)+1 end
     if not state.alive or not config.silent or not state.focused or not state.firing or not state.silentPoint then return nil end
     if typeof(origin)~="Vector3" or typeof(direction)~="Vector3" or not state.cameraOrigin then return nil end
     if direction.Magnitude<20 or (origin-state.cameraOrigin).Magnitude>25 then return nil end
@@ -555,12 +556,46 @@ local function installSilent()
 end
 installSilent()
 
+-- RIVALS Utility uses an endpoint and range rather than a direction vector.
+-- Keep the original result construction and all optional arguments intact.
+local utilityBridge=environment.RivalsBenchUtilityBridge
+local utilityOk,utilityError=pcall(function()
+    local storage=game:GetService("ReplicatedStorage")
+    local modules=storage:FindFirstChild("Modules")
+    local module=modules and modules:FindFirstChild("Utility")
+    if not module then return end
+    local utility=require(module)
+    if type(utility)~="table" or type(utility.Raycast)~="function" then return end
+    if not utilityBridge or utilityBridge.utility~=utility or utility.Raycast~=utilityBridge.wrapper then
+        local bridge={utility=utility,original=utility.Raycast}
+        bridge.wrapper=function(self,origin,endpoint,range,...)
+            if bridge.handler and typeof(origin)=="Vector3" and typeof(endpoint)=="Vector3" and type(range)=="number" then
+                local delta=endpoint-origin
+                if delta.Magnitude>0.001 then
+                    local ok,direction=pcall(bridge.handler,origin,delta.Unit*range)
+                    if ok and direction then endpoint=origin+direction end
+                end
+            end
+            return bridge.original(self,origin,endpoint,range,...)
+        end
+        utility.Raycast=bridge.wrapper
+        utilityBridge=bridge
+        environment.RivalsBenchUtilityBridge=bridge
+    end
+    utilityBridge.handler=rewriteShot
+    state.silentAvailable=true
+    state.silentReason="Utility endpoint adapter ready"
+    state.utilityAvailable=true
+end)
+if not utilityOk then state.utilityError=tostring(utilityError):sub(1,120) end
+
 local aimBinding="RivalsBenchAim_"..tostring(player.UserId)
 unload=function()
     if not state.alive then return end
     state.alive=false;state.aimPoint=nil;state.silentPoint=nil;state.silentTarget=nil
     RunService:UnbindFromRenderStep(aimBinding)
     if silentBridge.handler==ownedSilentHandler then silentBridge.handler=nil end
+    if utilityBridge and utilityBridge.handler==ownedSilentHandler then utilityBridge.handler=nil end
     restoreSkins()
     for _,connection in ipairs(state.connections) do connection:Disconnect() end
     for model in pairs(state.visuals) do clearVisual(model) end
@@ -646,7 +681,7 @@ track(RunService.RenderStepped:Connect(function(dt)
             elseif config.aim and not aimActive(true,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),true) then activity=config.aimMode=="Toggle" and "Right click to activate aim" or "Hold right click to activate aim"
             else activity="Target acquired" end
         end
-        local details=config.silent and (state.silentAvailable and (" · rays "..state.silentRays.." / redirected "..state.redirectedRays) or (" · "..state.silentReason)) or ""
+        local details=config.silent and (state.silentAvailable and (" · calls "..(state.observedRays or 0).." / redirects "..state.redirectedRays) or (" · "..state.silentReason)) or ""
         statusLabel.Text=string.format("%d opponents · %d eligible · %d blocked\n%s%s",#state.targets,state.eligible,state.occluded,activity,details)
         if (config.aim or config.silent) and os.clock()>=(state.nextDiagnostic or 0) and (state.diagnosticCount or 0)<18 then
             state.nextDiagnostic=os.clock()+5;state.diagnosticCount=(state.diagnosticCount or 0)+1
@@ -665,4 +700,4 @@ task.spawn(function()
     end
 end)
 environment.RivalsBench={config=config,state=state,unload=unload}
-print("[rivals] v1.0.4 Winter Glass loaded. Right Shift: menu. End: terminate. Aim activation defaults to Always when enabled.")
+print("[rivals] v1.0.5 Winter Glass loaded. Right Shift: menu. End: terminate. Aim activation defaults to Always when enabled.")
