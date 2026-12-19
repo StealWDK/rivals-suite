@@ -1,5 +1,5 @@
--- Rivals Bench 1.0.5 Winter Glass. Public game identity verified 2026-12-19.
--- Player overlays, camera aim assist, and reversible original local weapon finishes. Live testing pending.
+-- Rivals Bench 1.0.6 Winter Glass. Public game identity verified 2026-12-19.
+-- Gun-return camera data adapter and native camera rotation integration. Hit registration requires live verification.
 if game.GameId ~= 6035872082 and game.PlaceId ~= 17625359962 then
     warn("[rivals] Join RIVALS by Nosniy Games first.")
     return
@@ -60,7 +60,7 @@ local function button(owner,caption,x,y,width,height,callback)
 end
 local heading=text(panel,"Rivals Bench",20,14,235,26,20)
 heading.Font=Enum.Font.GothamMedium;heading.Active=true
-local subtitle=text(panel,"RIVALS  /  1.0.5",21,39,245,15,9)
+local subtitle=text(panel,"RIVALS  /  1.0.6",21,39,245,15,9)
 subtitle.TextColor3=colors.muted
 local reopen=button(gui,"Rivals Bench",16,16,150,36,function() panel.Visible=true end)
 reopen.Visible=false
@@ -501,101 +501,95 @@ local function updateSkinBrowser()
 end
 button(visualPage,"Browse loaded skins",0,226,324,26,function() browser.Visible=not browser.Visible;if browser.Visible then scanSkinCatalogue() end end)
 
-local silentBridge=environment.RivalsBenchRayBridge or {handler=nil}
-state.silentAvailable=environment.RivalsBenchRayBridge~=nil
-state.silentReason=state.silentAvailable and "Existing ray hook ready" or "Not initialized"
-state.silentRays=0
-state.redirectedRays=0
-local function rewriteShot(origin,direction)
-    if config.silent then state.observedRays=(state.observedRays or 0)+1 end
-    if not state.alive or not config.silent or not state.focused or not state.firing or not state.silentPoint then return nil end
-    if typeof(origin)~="Vector3" or typeof(direction)~="Vector3" or not state.cameraOrigin then return nil end
-    if direction.Magnitude<20 or (origin-state.cameraOrigin).Magnitude>25 then return nil end
-    state.silentRays=state.silentRays+1
-    local point=state.silentTarget and state.silentTarget.Parent and state.silentTarget.Position or state.silentPoint
-    local delta=point-origin
-    if delta.Magnitude<0.01 or delta.Magnitude>direction.Magnitude then return nil end
-    -- Limit changes to forward weapon-length rays while the fire button is down.
-    if direction.Unit:Dot(delta.Unit)<math.cos(math.rad(25)) then return nil end
-    state.redirectedRays=state.redirectedRays+1
-    return delta.Unit*direction.Magnitude
-end
-silentBridge.handler=rewriteShot
-local ownedSilentHandler=rewriteShot
-local function installSilent()
-    if state.silentAvailable then return end
-    if type(checkcaller)~="function" then state.silentReason="Executor missing checkcaller";return end
-    local function attempt(mode)
-        local original
-        local callback=function(owner,...)
-            local intercept=owner==Workspace and (mode=="Direct" or getnamecallmethod()=="Raycast")
-            if intercept and not checkcaller() and silentBridge.handler then
-                local arguments=table.pack(...)
-                local ok,changed=pcall(silentBridge.handler,arguments[1],arguments[2])
-                if ok and changed then
-                    arguments[2]=changed
-                    return original(owner,table.unpack(arguments,1,arguments.n))
-                end
-            end
-            return original(owner,...)
+-- Disable previous ray adapters: those also intercept visual tracer queries.
+local legacyRay=environment.RivalsBenchRayBridge
+if legacyRay then legacyRay.handler=nil end
+local legacyUtility=environment.RivalsBenchUtilityBridge
+if legacyUtility then legacyUtility.handler=nil end
+local cameraController,shotBridge
+state.silentAvailable=false
+state.silentReason="Shot adapter unavailable"
+state.shotCalls=0
+state.adjustedShots=0
+local function redirectCameraData(data,utility,point)
+    if type(data)~="table" then return nil end
+    local result={}
+    for key,value in pairs(data) do result[key]=value end
+    local changed=false
+    for index=0,1 do
+        local key=string.char(index)
+        local encoded=data[key]
+        if encoded then
+            local frame=typeof(encoded)=="CFrame" and encoded or utility:DecodeCFrame(encoded)
+            if typeof(frame)~="CFrame" then return nil end
+            if (point-frame.Position).Magnitude<0.01 then return nil end
+            local aimed=CFrame.lookAt(frame.Position,point)
+            result[key]=typeof(encoded)=="CFrame" and aimed or utility:EncodeCFrame(aimed)
+            changed=true
         end
-        local ok,err=pcall(function()
-            local wrapped=type(newcclosure)=="function" and newcclosure(callback) or callback
-            if mode=="Direct" then original=hookfunction(Workspace.Raycast,wrapped)
-            else original=hookmetamethod(game,"__namecall",wrapped) end
-            assert(type(original)=="function","Hook did not return original function")
-        end)
-        if ok then
-            environment.RivalsBenchRayBridge=silentBridge
-            state.silentAvailable=true;state.silentReason=mode.." ray hook ready"
-        else state.silentReason=tostring(err):sub(1,150) end
     end
-    if type(hookfunction)=="function" then attempt("Direct") end
-    if not state.silentAvailable and type(hookmetamethod)=="function" and type(getnamecallmethod)=="function" then attempt("Namecall") end
-    if not state.silentAvailable and state.silentReason=="Not initialized" then state.silentReason="Executor lacks raycast hook support" end
+    if not changed then return nil end
+    -- A previous aim intersection would override the camera direction.
+    result[string.char(2)]=nil
+    result[string.char(3)]=nil
+    return result
 end
-installSilent()
-
--- RIVALS Utility uses an endpoint and range rather than a direction vector.
--- Keep the original result construction and all optional arguments intact.
-local utilityBridge=environment.RivalsBenchUtilityBridge
-local utilityOk,utilityError=pcall(function()
-    local storage=game:GetService("ReplicatedStorage")
-    local modules=storage:FindFirstChild("Modules")
-    local module=modules and modules:FindFirstChild("Utility")
-    if not module then return end
-    local utility=require(module)
-    if type(utility)~="table" or type(utility.Raycast)~="function" then return end
-    if not utilityBridge or utilityBridge.utility~=utility or utility.Raycast~=utilityBridge.wrapper then
-        local bridge={utility=utility,original=utility.Raycast}
-        bridge.wrapper=function(self,origin,endpoint,range,...)
-            if bridge.handler and typeof(origin)=="Vector3" and typeof(endpoint)=="Vector3" and type(range)=="number" then
-                local delta=endpoint-origin
-                if delta.Magnitude>0.001 then
-                    local ok,direction=pcall(bridge.handler,origin,delta.Unit*range)
-                    if ok and direction then endpoint=origin+direction end
-                end
+local function adjustShot(data,utility)
+    if not state.alive or not config.silent or not state.focused or Input:GetFocusedTextBox() then return nil end
+    local camera=Workspace.CurrentCamera
+    local target=camera and pickTarget(camera,config.fov)
+    if not target then state.shotStatus="Shot unchanged · no visible target in FOV";return nil end
+    local adjusted=redirectCameraData(data,utility,target.Position)
+    if adjusted then
+        state.adjustedShots=state.adjustedShots+1
+        state.shotStatus="Shot direction updated · "..target.Parent.Name
+    else state.shotStatus="Unsupported camera data format" end
+    return adjusted
+end
+local shotOk,shotError=pcall(function()
+    local scripts=player:FindFirstChild("PlayerScripts")
+    local controllers=scripts and scripts:FindFirstChild("Controllers")
+    local cameraModule=controllers and controllers:FindFirstChild("CameraController")
+    if cameraModule then cameraController=require(cameraModule) end
+    local modules=scripts and scripts:FindFirstChild("Modules")
+    local itemTypes=modules and modules:FindFirstChild("ItemTypes")
+    local gunModule=itemTypes and itemTypes:FindFirstChild("Gun")
+    local sharedModules=game:GetService("ReplicatedStorage"):FindFirstChild("Modules")
+    local utilityModule=sharedModules and sharedModules:FindFirstChild("Utility")
+    if not gunModule or not utilityModule then return end
+    local gun,utility=require(gunModule),require(utilityModule)
+    if type(gun)~="table" or type(gun.StartShooting)~="function" then return end
+    shotBridge=environment.RivalsBenchShotBridge
+    if not shotBridge or shotBridge.gun~=gun or gun.StartShooting~=shotBridge.wrapper then
+        local bridge={gun=gun,original=gun.StartShooting}
+        bridge.wrapper=function(self,...)
+            local results=table.pack(bridge.original(self,...))
+            if results[1]==true and results[2]=="StartShooting" and self.ClientFighter and self.ClientFighter.IsLocalPlayer and bridge.handler then
+                local ok,data=pcall(bridge.handler,results[3],utility)
+                if ok and data then results[3]=data end
             end
-            return bridge.original(self,origin,endpoint,range,...)
+            return table.unpack(results,1,results.n)
         end
-        utility.Raycast=bridge.wrapper
-        utilityBridge=bridge
-        environment.RivalsBenchUtilityBridge=bridge
+        gun.StartShooting=bridge.wrapper
+        shotBridge=bridge
+        environment.RivalsBenchShotBridge=bridge
     end
-    utilityBridge.handler=rewriteShot
+    shotBridge.handler=function(data,helper)
+        if config.silent then state.shotCalls=state.shotCalls+1 end
+        return adjustShot(data,helper)
+    end
     state.silentAvailable=true
-    state.silentReason="Utility endpoint adapter ready"
-    state.utilityAvailable=true
+    state.silentReason="Gun shot adapter ready"
 end)
-if not utilityOk then state.utilityError=tostring(utilityError):sub(1,120) end
+if not shotOk then state.silentReason="Shot adapter: "..tostring(shotError):sub(1,110) end
+local ownedShotHandler=shotBridge and shotBridge.handler
 
 local aimBinding="RivalsBenchAim_"..tostring(player.UserId)
 unload=function()
     if not state.alive then return end
     state.alive=false;state.aimPoint=nil;state.silentPoint=nil;state.silentTarget=nil
     RunService:UnbindFromRenderStep(aimBinding)
-    if silentBridge.handler==ownedSilentHandler then silentBridge.handler=nil end
-    if utilityBridge and utilityBridge.handler==ownedSilentHandler then utilityBridge.handler=nil end
+    if shotBridge and shotBridge.handler==ownedShotHandler then shotBridge.handler=nil end
     restoreSkins()
     for _,connection in ipairs(state.connections) do connection:Disconnect() end
     for model in pairs(state.visuals) do clearVisual(model) end
@@ -614,7 +608,13 @@ RunService:BindToRenderStep(aimBinding,Enum.RenderPriority.Camera.Value+10,funct
     local camera=Workspace.CurrentCamera
     if not state.alive or not camera or not state.aimPoint then return end
     if aimActive(config.aim,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),state.focused) then
-        camera.CFrame=camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position,state.aimPoint),1-math.exp(-config.smoothing*dt))
+        local desired=camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position,state.aimPoint),1-math.exp(-config.smoothing*dt))
+        if cameraController and type(cameraController.MimicRotation)=="function" then
+            local ok,err=pcall(cameraController.MimicRotation,cameraController,desired.Rotation)
+            state.cameraControllerActive=ok
+            if not ok then state.status="Camera controller: "..tostring(err):sub(1,80) end
+        end
+        camera.CFrame=desired
     end
 end)
 local visualClock,targetClock=0,0
@@ -681,7 +681,7 @@ track(RunService.RenderStepped:Connect(function(dt)
             elseif config.aim and not aimActive(true,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),true) then activity=config.aimMode=="Toggle" and "Right click to activate aim" or "Hold right click to activate aim"
             else activity="Target acquired" end
         end
-        local details=config.silent and (state.silentAvailable and (" · calls "..(state.observedRays or 0).." / redirects "..state.redirectedRays) or (" · "..state.silentReason)) or ""
+        local details=config.silent and (state.silentAvailable and (" · shots "..state.shotCalls.." / aimed "..state.adjustedShots) or (" · "..state.silentReason)) or ""
         statusLabel.Text=string.format("%d opponents · %d eligible · %d blocked\n%s%s",#state.targets,state.eligible,state.occluded,activity,details)
         if (config.aim or config.silent) and os.clock()>=(state.nextDiagnostic or 0) and (state.diagnosticCount or 0)<18 then
             state.nextDiagnostic=os.clock()+5;state.diagnosticCount=(state.diagnosticCount or 0)+1
@@ -700,4 +700,4 @@ task.spawn(function()
     end
 end)
 environment.RivalsBench={config=config,state=state,unload=unload}
-print("[rivals] v1.0.5 Winter Glass loaded. Right Shift: menu. End: terminate. Aim activation defaults to Always when enabled.")
+print("[rivals] v1.0.6 Winter Glass loaded. Right Shift: menu. End: terminate. Aim activation defaults to Always when enabled.")
