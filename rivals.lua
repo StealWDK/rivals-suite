@@ -1,4 +1,4 @@
--- Rivals Bench 1.0.1 Winter Glass. Public game identity verified 2026-12-19.
+-- Rivals Bench 1.0.3 Winter Glass. Public game identity verified 2026-12-19.
 -- Player overlays, camera aim assist, and reversible original local weapon finishes. Live testing pending.
 if game.GameId ~= 6035872082 and game.PlaceId ~= 17625359962 then
     warn("[rivals] Join RIVALS by Nosniy Games first.")
@@ -12,7 +12,7 @@ local player=Players.LocalPlayer
 if not player then warn("[rivals] Local player unavailable");return end
 local environment=type(getgenv)=="function" and getgenv() or _G
 if environment.RivalsBench and environment.RivalsBench.unload then environment.RivalsBench.unload() end
-local config={esp=false,aim=false,silent=false,aimMode="Toggle",skins=false,wall=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
+local config={esp=false,aim=false,silent=false,aimMode="Toggle",skins=false,wall=true,teamCheck=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
 local state={alive=true,connections={},targets={},visuals={},aimPoint=nil,status="Ready",eligible=0,inFov=0,occluded=0}
 local function track(connection) state.connections[#state.connections+1]=connection end
 state.aimLatched=false
@@ -60,7 +60,7 @@ local function button(owner,caption,x,y,width,height,callback)
 end
 local heading=text(panel,"Rivals Bench",20,14,235,26,20)
 heading.Font=Enum.Font.GothamMedium;heading.Active=true
-local subtitle=text(panel,"RIVALS  /  1.0.1",21,39,245,15,9)
+local subtitle=text(panel,"RIVALS  /  1.0.3",21,39,245,15,9)
 subtitle.TextColor3=colors.muted
 local reopen=button(gui,"Rivals Bench",16,16,150,36,function() panel.Visible=true end)
 reopen.Visible=false
@@ -119,7 +119,7 @@ local activationButton=button(aimPage,"",224,170,100,32,function()
 end)
 activationButton.TextSize=11
 local partButton=button(aimPage,"",0,214,156,32,function() config.head=not config.head end)
-button(aimPage,"Refresh targets",168,214,156,32,function() state.nextScan=0 end)
+local teamButton=button(aimPage,"Team check · ON",168,214,156,32,function() config.teamCheck=not config.teamCheck end)
 
 local statusCard=make("Frame",panel,{Position=UDim2.fromOffset(18,389),Size=UDim2.fromOffset(324,57),BackgroundColor3=Color3.fromRGB(15,20,30),BackgroundTransparency=0.15,BorderSizePixel=0})
 make("UICorner",statusCard,{CornerRadius=UDim.new(0,12)})
@@ -165,11 +165,17 @@ local function rootOf(model)
     return model and (model:FindFirstChild("UpperTorso") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChild("Head"))
 end
 local function faction(model,owner)
-    if owner and owner.Team then return tostring(owner.Team) end
-    local team=model and (model:GetAttribute("Team") or model:GetAttribute("TeamName") or model:GetAttribute("Faction"))
+    local team=model and (model:GetAttribute("TeamId") or model:GetAttribute("TeamName") or model:GetAttribute("Faction") or model:GetAttribute("Team"))
+    if team~=nil then return tostring(team) end
+    if owner then
+        team=owner:GetAttribute("TeamId") or owner:GetAttribute("TeamName") or owner:GetAttribute("Faction")
+        if team~=nil then return tostring(team) end
+        if not owner.Neutral and owner.Team then return tostring(owner.Team) end
+    end
     return team and tostring(team) or nil
 end
 local function enemy(target)
+    if not config.teamCheck then return true end
     local ours=faction(player.Character,player)
     local theirs=faction(target.model,target.owner)
     if ours~=nil and theirs~=nil then return ours~=theirs end
@@ -183,12 +189,47 @@ local function living(model)
     local health=model:GetAttribute("Health")
     return type(health)=="number" and health>0
 end
+local scanRunning=false
 local function scan()
-    local targets={}
-    for _,other in ipairs(Players:GetPlayers()) do
-        if other~=player and other.Character then targets[#targets+1]={model=other.Character,owner=other,kind="Player"} end
-    end
-    state.targets=targets
+    if scanRunning then return end
+    scanRunning=true
+    task.spawn(function()
+        local ok,err=pcall(function()
+            local targets,known,owners={},{},{}
+            local online=Players:GetPlayers()
+            state.playersSeen=#online
+            for _,other in ipairs(online) do
+                owners[other.Name]=other
+                if other~=player and other.Character then
+                    targets[#targets+1]={model=other.Character,owner=other,kind="Player"}
+                    known[other.Character]=true
+                end
+            end
+            local queue,index={Workspace},1
+            while index<=#queue and index<=5000 and state.alive do
+                local node=queue[index];index=index+1
+                if node~=Workspace.CurrentCamera and node~=player.Character then
+                    if node:IsA("Model") and not known[node] and node.Name~=player.Name then
+                        local root=rootOf(node)
+                        local health=node:FindFirstChildOfClass("Humanoid")
+                        if root and (health or type(node:GetAttribute("Health"))=="number") then
+                            local owner=owners[node.Name]
+                            if not owner then
+                                local id=node:GetAttribute("UserId") or node:GetAttribute("PlayerUserId")
+                                if id then for _,candidate in ipairs(online) do if candidate.UserId==id then owner=candidate;break end end end
+                            end
+                            if owner~=player then targets[#targets+1]={model=node,owner=owner,kind="Player"};known[node]=true end
+                        end
+                    end
+                    for _,child in ipairs(node:GetChildren()) do if #queue<5000 then queue[#queue+1]=child end end
+                end
+                if index%100==0 then task.wait() end
+            end
+            if state.alive then state.targets=targets end
+        end)
+        if not ok then state.status="Target scan: "..tostring(err) end
+        scanRunning=false
+    end)
 end
 local function clearVisual(model)
     local entry=state.visuals[model]
@@ -256,8 +297,10 @@ local finishes={
 }
 local skinIndex=1
 local originalAppearance={}
+local activePartSources={}
 local appearanceCount=0
 local function restoreAppearance(part,entry)
+    for _,clone in ipairs(entry.skinClones or {}) do pcall(function() clone:Destroy() end) end
     pcall(function()
         part.Color=entry.color;part.Material=entry.material;part.Reflectance=entry.reflectance
         if entry.texture~=nil then part.TextureID=entry.texture end
@@ -270,7 +313,7 @@ local function restoreAppearance(part,entry)
 end
 local function restoreSkins()
     for part,entry in pairs(originalAppearance) do restoreAppearance(part,entry) end
-    originalAppearance={};appearanceCount=0;state.skinParts=0
+    originalAppearance={};activePartSources={};appearanceCount=0;state.skinParts=0
 end
 state.restoreSkins=restoreSkins
 local function applyFinish(part)
@@ -302,6 +345,7 @@ local function applyFinish(part)
     for decal in pairs(entry.decals) do decal.Transparency=1 end
     entry.applied=skinIndex
 end
+local sourceForPart,applyAssetAppearance
 local function skinStep()
     if not config.skins then return end
     for part,entry in pairs(originalAppearance) do
@@ -324,7 +368,10 @@ local function skinStep()
         while index<=#queue and index<=500 do
             local node=queue[index];index=index+1
             if node:IsA("BasePart") then
-                local ok=pcall(applyFinish,node)
+                local source=sourceForPart and sourceForPart(node)
+                local ok
+                if source then ok=pcall(applyAssetAppearance,node,source)
+                else ok=pcall(applyFinish,node) end
                 if ok and originalAppearance[node] then count=count+1 end
             end
             for _,child in ipairs(node:GetChildren()) do if #queue<500 then queue[#queue+1]=child end end
@@ -333,6 +380,125 @@ local function skinStep()
     state.skinParts=count
 end
 local skinButton=button(visualPage,"",0,186,324,34,function() skinIndex=skinIndex%#finishes+1 end)
+
+local selectedWeapon=1
+local selectedAsset=1
+local activeSkinAssets={}
+local skinWeapons,skinAssets={},{}
+local skinCatalogueAt=-100
+local function cleanName(name) return tostring(name):lower():gsub("[^%w]","") end
+local function scanSkinCatalogue()
+    skinWeapons={};skinAssets={}
+    local scripts=player:FindFirstChild("PlayerScripts")
+    local assets=scripts and scripts:FindFirstChild("Assets")
+    local models=assets and assets:FindFirstChild("ViewModels")
+    local weapons=models and models:FindFirstChild("Weapons")
+    if weapons then
+        for _,weapon in ipairs(weapons:GetChildren()) do
+            if weapon:IsA("Model") then skinWeapons[#skinWeapons+1]=weapon.Name end
+        end
+    end
+    if models then
+        local queue,index={models},1
+        while index<=#queue and index<2500 do
+            local node=queue[index];index=index+1
+            if node~=weapons and node:IsA("Model") and node.Parent~=weapons then
+                skinAssets[#skinAssets+1]={name=node.Parent.Name.." / "..node.Name,model=node}
+            elseif node~=weapons then
+                for _,child in ipairs(node:GetChildren()) do if #queue<2500 then queue[#queue+1]=child end end
+            end
+        end
+    end
+    table.sort(skinWeapons)
+    table.sort(skinAssets,function(a,b) return a.name<b.name end)
+    selectedWeapon=math.max(1,math.min(selectedWeapon,#skinWeapons))
+    selectedAsset=1
+    skinCatalogueAt=os.clock()
+end
+sourceForPart=function(part)
+    local name=part.Name:lower()
+    if name:find("arm",1,true) or name:find("hand",1,true) then return nil end
+    local first=Workspace:FindFirstChild("ViewModels")
+    first=first and first:FindFirstChild("FirstPerson")
+    local model=part
+    while model and model.Parent and model.Parent~=first and model.Parent~=Workspace.CurrentCamera do model=model.Parent end
+    if not model or not model.Parent then return nil end
+    local weaponName=model.Name:match("^"..player.Name:gsub("([^%w])","%%%1").."%s+%-%s+(.+)$") or model:GetAttribute("WeaponName") or model.Name
+    local selection=activeSkinAssets[cleanName(weaponName)]
+    if not selection then return nil end
+    local root=selection.model
+    if not root.Parent then return nil end
+    local queue,index={root},1
+    while index<=#queue and index<350 do
+        local node=queue[index];index=index+1
+        if node:IsA("BasePart") and cleanName(node.Name)==cleanName(part.Name) then return node end
+        for _,child in ipairs(node:GetChildren()) do if #queue<350 then queue[#queue+1]=child end end
+    end
+    return nil
+end
+applyAssetAppearance=function(part,source)
+    local existing=originalAppearance[part]
+    if not existing then
+        applyFinish(part)
+        existing=originalAppearance[part]
+    end
+    if not existing or activePartSources[part]==source then return end
+    local clones=existing.skinClones or {}
+    for _,clone in ipairs(clones) do clone:Destroy() end
+    existing.skinClones={}
+    part.Color=source.Color;part.Material=source.Material;part.Reflectance=source.Reflectance
+    if part:IsA("MeshPart") and source:IsA("MeshPart") then part.TextureID=source.TextureID end
+    for _,child in ipairs(source:GetChildren()) do
+        if child:IsA("SurfaceAppearance") or child:IsA("Decal") or child:IsA("Texture") then
+            local clone=child:Clone()
+            if clone then clone.Parent=part;existing.skinClones[#existing.skinClones+1]=clone end
+        end
+    end
+    activePartSources[part]=source
+end
+local function filteredSkins(query)
+    local result={}
+    query=query:lower()
+    for _,entry in ipairs(skinAssets) do
+        if entry.name:lower():find(query,1,true) then result[#result+1]=entry end
+    end
+    return result
+end
+local browser=make("Frame",gui,{Name="SkinBrowser",Size=UDim2.fromOffset(330,284),Position=UDim2.fromOffset(405,90),BackgroundColor3=colors.background,BackgroundTransparency=0.08,BorderSizePixel=0,Visible=false})
+make("UICorner",browser,{CornerRadius=UDim.new(0,16)})
+make("UIStroke",browser,{Color=colors.accent,Transparency=0.65,Thickness=1})
+text(browser,"LOADED SKINS",16,12,245,24,15)
+button(browser,"−",288,12,26,24,function() browser.Visible=false end)
+local search=make("TextBox",browser,{Position=UDim2.fromOffset(16,46),Size=UDim2.fromOffset(298,30),Text="",PlaceholderText="Search skin name or case",ClearTextOnFocus=false,BackgroundColor3=colors.card,TextColor3=colors.text,Font=Enum.Font.Gotham,TextSize=12,BorderSizePixel=0})
+local weaponButton=button(browser,"Scan weapons",16,86,298,30,function() selectedWeapon=selectedWeapon%math.max(1,#skinWeapons)+1 end)
+local assetLabel=text(browser,"",16,124,298,34,11)
+button(browser,"Previous",16,164,143,28,function() local entries=filteredSkins(search.Text);selectedAsset=(selectedAsset-2)%math.max(1,#entries)+1 end)
+button(browser,"Next",171,164,143,28,function() local entries=filteredSkins(search.Text);selectedAsset=selectedAsset%math.max(1,#entries)+1 end)
+button(browser,"Apply locally",16,202,143,30,function()
+    local entries=filteredSkins(search.Text)
+    local entry=entries[selectedAsset]
+    local weapon=skinWeapons[selectedWeapon]
+    if not entry or not weapon then state.status="No loaded weapon or skin selected";return end
+    restoreSkins()
+    activePartSources={}
+    activeSkinAssets[cleanName(weapon)]=entry
+    config.skins=true
+    state.status="Local texture skin set for "..weapon
+end)
+button(browser,"Restore all",171,202,143,30,function()
+    activeSkinAssets={};activePartSources={};restoreSkins();config.skins=false
+end)
+button(browser,"Refresh assets",16,242,143,26,scanSkinCatalogue)
+text(browser,"Matching weapon parts only",171,242,143,26,10).TextColor3=colors.muted
+local function updateSkinBrowser()
+    if not browser.Visible then return end
+    if os.clock()-skinCatalogueAt>10 then scanSkinCatalogue() end
+    local entries=filteredSkins(search.Text)
+    if selectedAsset>#entries then selectedAsset=1 end
+    weaponButton.Text="Weapon · "..(skinWeapons[selectedWeapon] or "none loaded")
+    assetLabel.Text=#entries>0 and (selectedAsset.."/"..#entries.." · "..entries[selectedAsset].name) or "No matching skins loaded"
+end
+button(visualPage,"Browse loaded skins",0,226,324,26,function() browser.Visible=not browser.Visible;if browser.Visible then scanSkinCatalogue() end end)
 
 local silentBridge=environment.RivalsBenchRayBridge or {handler=nil}
 state.silentAvailable=environment.RivalsBenchRayBridge~=nil
@@ -388,9 +554,11 @@ local function installSilent()
 end
 installSilent()
 
+local aimBinding="RivalsBenchAim_"..tostring(player.UserId)
 unload=function()
     if not state.alive then return end
     state.alive=false;state.aimPoint=nil;state.silentPoint=nil;state.silentTarget=nil
+    RunService:UnbindFromRenderStep(aimBinding)
     if silentBridge.handler==ownedSilentHandler then silentBridge.handler=nil end
     restoreSkins()
     for _,connection in ipairs(state.connections) do connection:Disconnect() end
@@ -406,6 +574,13 @@ track(Input.InputBegan:Connect(function(input,processed)
     elseif input.KeyCode==Enum.KeyCode.RightShift then visible(not panel.Visible)
     elseif input.KeyCode==Enum.KeyCode.End then unload() end
 end))
+RunService:BindToRenderStep(aimBinding,Enum.RenderPriority.Camera.Value+10,function(dt)
+    local camera=Workspace.CurrentCamera
+    if not state.alive or not camera or not state.aimPoint then return end
+    if aimActive(config.aim,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),state.focused) then
+        camera.CFrame=camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position,state.aimPoint),1-math.exp(-config.smoothing*dt))
+    end
+end)
 local visualClock,targetClock=0,0
 state.nextScan=0
 track(RunService.RenderStepped:Connect(function(dt)
@@ -432,9 +607,6 @@ track(RunService.RenderStepped:Connect(function(dt)
         state.silentTarget=silentTarget or nil
         state.silentPoint=silentTarget and silentTarget.Position or nil
     end
-    if state.aimPoint and aimActive(config.aim,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),state.focused) then
-        camera.CFrame=camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position,state.aimPoint),1-math.exp(-config.smoothing*dt))
-    end
     if visualClock>=0.2 then
         visualClock=0
         local ok,err=pcall(updateVisuals)
@@ -457,10 +629,16 @@ track(RunService.RenderStepped:Connect(function(dt)
         fovButton.Text="FOV · "..math.floor(radius).." px";smoothButton.Text="Speed · "..config.smoothing
         activationButton.Text=config.aimMode=="Toggle" and ("Toggle · "..(state.aimLatched and "ON" or "OFF")) or config.aimMode
         partButton.Text="Target · "..(config.head and "Head" or "Torso")
+        teamButton.Text="Team check · "..(config.teamCheck and "ON" or "OFF")
         local skinOk,skinError=pcall(skinStep)
         if not skinOk then state.status="Skin update: "..tostring(skinError) end
+        updateSkinBrowser()
         skinButton.Text="Finish · "..finishes[skinIndex].name.." · local appearance"
-        statusLabel.Text=string.format("%d players · %d eligible · %d blocked\n%s",#state.targets,state.eligible,state.occluded,config.silent and (state.silentAvailable and ("Silent rays "..state.silentRays.." · redirected "..state.redirectedRays) or state.silentReason) or config.skins and ("Skin · "..finishes[skinIndex].name.." · "..(state.skinParts or 0).." parts") or state.status)
+        statusLabel.Text=string.format("%d targets · %d eligible · %d blocked\n%s",#state.targets,state.eligible,state.occluded,config.silent and (state.silentAvailable and ("Online "..(state.playersSeen or 0).." · rays "..state.silentRays.." · redirected "..state.redirectedRays) or state.silentReason) or config.skins and ("Skin · "..finishes[skinIndex].name.." · "..(state.skinParts or 0).." parts") or state.status)
+        if (config.aim or config.silent) and os.clock()>=(state.nextDiagnostic or 0) and (state.diagnosticCount or 0)<18 then
+            state.nextDiagnostic=os.clock()+5;state.diagnosticCount=(state.diagnosticCount or 0)+1
+            print("[rivals:match] "..statusLabel.Text:gsub("\n"," | ").." | aim selected="..tostring(state.aimPoint~=nil).." | silent selected="..tostring(state.silentPoint~=nil).." | activation="..config.aimMode.." | latched="..tostring(state.aimLatched))
+        end
 
     end
 end))
@@ -474,4 +652,4 @@ task.spawn(function()
     end
 end)
 environment.RivalsBench={config=config,state=state,unload=unload}
-print("[rivals] v1.0.1 Winter Glass loaded. Right Shift: menu. End: terminate. Local skins are cosmetic finishes.")
+print("[rivals] v1.0.3 Winter Glass loaded. Right Shift: menu. End: terminate. Local skin catalogue enabled.")
