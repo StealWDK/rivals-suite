@@ -1,4 +1,4 @@
--- Rivals Bench 1.0.3 Winter Glass. Public game identity verified 2026-12-19.
+-- Rivals Bench 1.0.4 Winter Glass. Public game identity verified 2026-12-19.
 -- Player overlays, camera aim assist, and reversible original local weapon finishes. Live testing pending.
 if game.GameId ~= 6035872082 and game.PlaceId ~= 17625359962 then
     warn("[rivals] Join RIVALS by Nosniy Games first.")
@@ -12,7 +12,7 @@ local player=Players.LocalPlayer
 if not player then warn("[rivals] Local player unavailable");return end
 local environment=type(getgenv)=="function" and getgenv() or _G
 if environment.RivalsBench and environment.RivalsBench.unload then environment.RivalsBench.unload() end
-local config={esp=false,aim=false,silent=false,aimMode="Toggle",skins=false,wall=true,teamCheck=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
+local config={esp=false,aim=false,silent=false,aimMode="Always",skins=false,wall=true,teamCheck=true,teams=false,crosshair=true,fov=140,smoothing=12,head=true}
 local state={alive=true,connections={},targets={},visuals={},aimPoint=nil,status="Ready",eligible=0,inFov=0,occluded=0}
 local function track(connection) state.connections[#state.connections+1]=connection end
 state.aimLatched=false
@@ -60,7 +60,7 @@ local function button(owner,caption,x,y,width,height,callback)
 end
 local heading=text(panel,"Rivals Bench",20,14,235,26,20)
 heading.Font=Enum.Font.GothamMedium;heading.Active=true
-local subtitle=text(panel,"RIVALS  /  1.0.3",21,39,245,15,9)
+local subtitle=text(panel,"RIVALS  /  1.0.4",21,39,245,15,9)
 subtitle.TextColor3=colors.muted
 local reopen=button(gui,"Rivals Bench",16,16,150,36,function() panel.Visible=true end)
 reopen.Visible=false
@@ -113,7 +113,7 @@ local fovIndex,smoothIndex=2,2
 local fovButton=button(aimPage,"",0,170,100,32,function() fovIndex=fovIndex%#fovOptions+1;config.fov=fovOptions[fovIndex] end)
 local smoothButton=button(aimPage,"",112,170,100,32,function() smoothIndex=smoothIndex%#smoothOptions+1;config.smoothing=smoothOptions[smoothIndex] end)
 local activationModes={"Toggle","Hold","Always"}
-local activationIndex=1
+local activationIndex=3
 local activationButton=button(aimPage,"",224,170,100,32,function()
     activationIndex=activationIndex%#activationModes+1;config.aimMode=activationModes[activationIndex];state.aimLatched=false;state.status="Aim activation: "..config.aimMode
 end)
@@ -218,7 +218,8 @@ local function scan()
                                 local id=node:GetAttribute("UserId") or node:GetAttribute("PlayerUserId")
                                 if id then for _,candidate in ipairs(online) do if candidate.UserId==id then owner=candidate;break end end end
                             end
-                            if owner~=player then targets[#targets+1]={model=node,owner=owner,kind="Player"};known[node]=true end
+                            -- Display mannequins and practice dummies are not player opponents.
+                            if owner and owner~=player then targets[#targets+1]={model=node,owner=owner,kind="Player"};known[node]=true end
                         end
                     end
                     for _,child in ipairs(node:GetChildren()) do if #queue<5000 then queue[#queue+1]=child end end
@@ -502,7 +503,7 @@ button(visualPage,"Browse loaded skins",0,226,324,26,function() browser.Visible=
 
 local silentBridge=environment.RivalsBenchRayBridge or {handler=nil}
 state.silentAvailable=environment.RivalsBenchRayBridge~=nil
-state.silentReason="Not initialized"
+state.silentReason=state.silentAvailable and "Existing ray hook ready" or "Not initialized"
 state.silentRays=0
 state.redirectedRays=0
 local function rewriteShot(origin,direction)
@@ -634,7 +635,19 @@ track(RunService.RenderStepped:Connect(function(dt)
         if not skinOk then state.status="Skin update: "..tostring(skinError) end
         updateSkinBrowser()
         skinButton.Text="Finish · "..finishes[skinIndex].name.." · local appearance"
-        statusLabel.Text=string.format("%d targets · %d eligible · %d blocked\n%s",#state.targets,state.eligible,state.occluded,config.silent and (state.silentAvailable and ("Online "..(state.playersSeen or 0).." · rays "..state.silentRays.." · redirected "..state.redirectedRays) or state.silentReason) or config.skins and ("Skin · "..finishes[skinIndex].name.." · "..(state.skinParts or 0).." parts") or state.status)
+        local activity=state.status
+        if config.aim or config.silent then
+            if not state.focused then activity="Paused · focus the Roblox window"
+            elseif Input:GetFocusedTextBox() then activity="Paused · close the text input"
+            elseif #state.targets==0 then activity="No player opponents · join a duel"
+            elseif state.eligible==0 then activity="No living enemies · check match teams"
+            elseif state.occluded>0 and not state.aimPoint and not state.silentPoint then activity="Target blocked by geometry"
+            elseif not state.aimPoint and not state.silentPoint then activity="No enemy inside the FOV circle"
+            elseif config.aim and not aimActive(true,config.aimMode,state.aimLatched,Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2),true) then activity=config.aimMode=="Toggle" and "Right click to activate aim" or "Hold right click to activate aim"
+            else activity="Target acquired" end
+        end
+        local details=config.silent and (state.silentAvailable and (" · rays "..state.silentRays.." / redirected "..state.redirectedRays) or (" · "..state.silentReason)) or ""
+        statusLabel.Text=string.format("%d opponents · %d eligible · %d blocked\n%s%s",#state.targets,state.eligible,state.occluded,activity,details)
         if (config.aim or config.silent) and os.clock()>=(state.nextDiagnostic or 0) and (state.diagnosticCount or 0)<18 then
             state.nextDiagnostic=os.clock()+5;state.diagnosticCount=(state.diagnosticCount or 0)+1
             print("[rivals:match] "..statusLabel.Text:gsub("\n"," | ").." | aim selected="..tostring(state.aimPoint~=nil).." | silent selected="..tostring(state.silentPoint~=nil).." | activation="..config.aimMode.." | latched="..tostring(state.aimLatched))
@@ -652,4 +665,4 @@ task.spawn(function()
     end
 end)
 environment.RivalsBench={config=config,state=state,unload=unload}
-print("[rivals] v1.0.3 Winter Glass loaded. Right Shift: menu. End: terminate. Local skin catalogue enabled.")
+print("[rivals] v1.0.4 Winter Glass loaded. Right Shift: menu. End: terminate. Aim activation defaults to Always when enabled.")
